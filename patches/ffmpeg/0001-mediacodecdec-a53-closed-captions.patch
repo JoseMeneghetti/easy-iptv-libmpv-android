@@ -1,0 +1,247 @@
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index ea9362b..89ae9c9 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -32,7 +32,11 @@
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/internal.h"
++#include "libavutil/buffer.h"
++#include "libavutil/frame.h"
++#include "libavutil/mathematics.h"
+ 
++#include "atsc_a53.h"
+ #include "avcodec.h"
+ #include "codec_internal.h"
+ #include "decode.h"
+@@ -45,6 +49,19 @@
+ #include "mediacodec_wrapper.h"
+ #include "mediacodecdec_common.h"
+ 
++/*
++ * Closed captions (ATSC A/53, CEA-608/708) travel in SEI NAL units that
++ * MediaCodec consumes without exporting them. They are read here from each
++ * packet before it is queued and attached to the output frame with the same
++ * presentation time as AV_FRAME_DATA_A53_CC, like the software decoders do.
++ */
++#define MEDIACODEC_CC_MAX 64
++
++typedef struct MediaCodecCC {
++    int64_t pts_us;
++    AVBufferRef *buf;
++} MediaCodecCC;
++
+ typedef struct MediaCodecH264DecContext {
+ 
+     AVClass *avclass;
+@@ -59,8 +76,158 @@ typedef struct MediaCodecH264DecContext {
+     int use_ndk_codec;
+     // Ref. MediaFormat KEY_OPERATING_RATE
+     int operating_rate;
++
++    MediaCodecCC cc[MEDIACODEC_CC_MAX];
++    int cc_count;
++    uint8_t *cc_rbsp;
++    unsigned int cc_rbsp_size;
+ } MediaCodecH264DecContext;
+ 
++static void mediacodec_cc_drop(MediaCodecH264DecContext *s, int i)
++{
++    av_buffer_unref(&s->cc[i].buf);
++    memmove(&s->cc[i], &s->cc[i + 1], (s->cc_count - i - 1) * sizeof(*s->cc));
++    s->cc_count--;
++}
++
++static void mediacodec_cc_clear(MediaCodecH264DecContext *s)
++{
++    while (s->cc_count > 0)
++        mediacodec_cc_drop(s, s->cc_count - 1);
++}
++
++static int64_t mediacodec_cc_us(AVCodecContext *avctx, int64_t pts)
++{
++    if (avctx->pkt_timebase.num && avctx->pkt_timebase.den)
++        return av_rescale_q(pts, avctx->pkt_timebase, AV_TIME_BASE_Q);
++    return pts;
++}
++
++/* One itu_t_t35 SEI payload: US / ATSC / "GA94" carries A/53 cc_data. */
++static void mediacodec_cc_t35(AVBufferRef **buf, const uint8_t *p, int size)
++{
++    if (size < 7 || p[0] != 0xB5 || AV_RB16(p + 1) != 0x0031 ||
++        AV_RB32(p + 3) != MKBETAG('G', 'A', '9', '4'))
++        return;
++    ff_parse_a53_cc(buf, p + 7, size - 7);
++}
++
++/* SEI RBSP (emulation prevention removed, NAL header skipped). */
++static void mediacodec_cc_sei(AVBufferRef **buf, const uint8_t *r, int len)
++{
++    int i = 0;
++
++    while (len - i > 1) {
++        int type = 0, size = 0;
++
++        while (i < len && r[i] == 0xFF)
++            type += r[i++];
++        if (i >= len)
++            return;
++        type += r[i++];
++        while (i < len && r[i] == 0xFF)
++            size += r[i++];
++        if (i >= len)
++            return;
++        size += r[i++];
++        if (size > len - i)
++            return;
++        if (type == 4) /* user_data_registered_itu_t_t35 */
++            mediacodec_cc_t35(buf, r + i, size);
++        i += size;
++    }
++}
++
++static void mediacodec_cc_extract(AVCodecContext *avctx, MediaCodecH264DecContext *s,
++                                  const AVPacket *pkt)
++{
++    const uint8_t *p, *end;
++    AVBufferRef *buf = NULL;
++    int hevc = avctx->codec_id == AV_CODEC_ID_HEVC;
++
++    if (avctx->codec_id != AV_CODEC_ID_H264 && !hevc)
++        return;
++    if (!pkt->data || pkt->size <= 0 || pkt->pts == AV_NOPTS_VALUE)
++        return;
++
++    p = pkt->data;
++    end = p + pkt->size;
++    while (end - p > 3) {
++        const uint8_t *nal, *next;
++        int is_sei, hdr;
++
++        if (p[0] || p[1] || p[2] != 1) {
++            p++;
++            continue;
++        }
++        nal = p + 3;
++        for (next = nal; end - next > 3; next++)
++            if (!next[0] && !next[1] && next[2] <= 1)
++                break;
++        if (end - next <= 3)
++            next = end;
++
++        is_sei = hevc ? ((nal[0] >> 1) & 0x3F) == 39 : (nal[0] & 0x1F) == 6;
++        hdr = hevc ? 2 : 1;
++        if (is_sei && next - nal > hdr) {
++            const uint8_t *q = nal + hdr;
++            int n = 0, zeros = 0;
++
++            av_fast_malloc(&s->cc_rbsp, &s->cc_rbsp_size, next - q);
++            if (!s->cc_rbsp)
++                break;
++            for (; q < next; q++) {
++                if (zeros >= 2 && *q == 0x03) {
++                    zeros = 0;
++                    continue;
++                }
++                zeros = *q ? 0 : zeros + 1;
++                s->cc_rbsp[n++] = *q;
++            }
++            mediacodec_cc_sei(&buf, s->cc_rbsp, n);
++        }
++        p = next;
++    }
++
++    if (!buf)
++        return;
++    if (s->cc_count == MEDIACODEC_CC_MAX)
++        mediacodec_cc_drop(s, 0);
++    s->cc[s->cc_count].pts_us = mediacodec_cc_us(avctx, pkt->pts);
++    s->cc[s->cc_count].buf = buf;
++    s->cc_count++;
++}
++
++/* Output frames come in presentation order: older entries can be dropped. */
++static void mediacodec_cc_attach(AVCodecContext *avctx, MediaCodecH264DecContext *s,
++                                 AVFrame *frame)
++{
++    int64_t us, tolerance = 2;
++    int i = 0;
++
++    if (!s->cc_count || frame->pts == AV_NOPTS_VALUE)
++        return;
++    if (avctx->pkt_timebase.num && avctx->pkt_timebase.den)
++        tolerance = FFMAX(2, av_rescale_q(1, avctx->pkt_timebase, AV_TIME_BASE_Q) + 1);
++    us = mediacodec_cc_us(avctx, frame->pts);
++
++    while (i < s->cc_count) {
++        int64_t diff = s->cc[i].pts_us - us;
++
++        if (FFABS(diff) <= tolerance) {
++            if (av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_A53_CC, s->cc[i].buf))
++                s->cc[i].buf = NULL;
++            mediacodec_cc_drop(s, i);
++            return;
++        }
++        if (diff < -tolerance) {
++            mediacodec_cc_drop(s, i);
++            continue;
++        }
++        i++;
++    }
++}
++
+ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+ {
+     MediaCodecH264DecContext *s = avctx->priv_data;
+@@ -70,6 +237,10 @@ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+ 
+     av_packet_unref(&s->buffered_pkt);
+ 
++    mediacodec_cc_clear(s);
++    av_freep(&s->cc_rbsp);
++    s->cc_rbsp_size = 0;
++
+     return 0;
+ }
+ 
+@@ -486,7 +657,7 @@ done:
+     return ret;
+ }
+ 
+-static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++static int mediacodec_receive_frame_internal(AVCodecContext *avctx, AVFrame *frame)
+ {
+     MediaCodecH264DecContext *s = avctx->priv_data;
+     int ret;
+@@ -553,6 +724,8 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ 
+         /* fetch new packet or eof */
+         ret = ff_decode_get_packet(avctx, &s->buffered_pkt);
++        if (ret >= 0)
++            mediacodec_cc_extract(avctx, s, &s->buffered_pkt);
+         if (ret == AVERROR_EOF) {
+             AVPacket null_pkt = { 0 };
+             ret = ff_mediacodec_dec_send(avctx, s->ctx, &null_pkt, true);
+@@ -569,11 +742,22 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     return AVERROR(EAGAIN);
+ }
+ 
++static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    MediaCodecH264DecContext *s = avctx->priv_data;
++    int ret = mediacodec_receive_frame_internal(avctx, frame);
++
++    if (ret >= 0)
++        mediacodec_cc_attach(avctx, s, frame);
++    return ret;
++}
++
+ static void mediacodec_decode_flush(AVCodecContext *avctx)
+ {
+     MediaCodecH264DecContext *s = avctx->priv_data;
+ 
+     av_packet_unref(&s->buffered_pkt);
++    mediacodec_cc_clear(s);
+ 
+     ff_mediacodec_dec_flush(avctx, s->ctx);
+ }

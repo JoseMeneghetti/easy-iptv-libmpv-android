@@ -1,0 +1,129 @@
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index 89ae9c9..4ab6000 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -27,6 +27,7 @@
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/common.h"
++#include "libavutil/dovi_meta.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/intreadwrite.h"
+@@ -76,6 +77,7 @@ typedef struct MediaCodecH264DecContext {
+     int use_ndk_codec;
+     // Ref. MediaFormat KEY_OPERATING_RATE
+     int operating_rate;
++    int dolbyvision;
+ 
+     MediaCodecCC cc[MEDIACODEC_CC_MAX];
+     int cc_count;
+@@ -476,6 +478,49 @@ static int common_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
+ }
+ #endif
+ 
++#if CONFIG_HEVC_MEDIACODEC_DECODER
++/*
++ * Dolby Vision perfil 5 (IPTPQc2) e 4 sem a camada base compatível: o decodificador
++ * video/hevc ignora o RPU (NAL 62) e a imagem sai verde. Com o registro dvcC/dvvC
++ * (AV_PKT_DATA_DOVI_CONF), abre video/dolby-vision com o perfil DV, como o ExoPlayer.
++ * csd-0 e o BSF hevc_mp4toannexb continuam iguais (o NAL 62 passa intacto).
++ * Os perfis 7 e 8 continuam em video/hevc (camada base HDR10/SDR/HLG).
++ */
++static int hevc_set_dolby_vision(AVCodecContext *avctx, FFAMediaFormat *format,
++                                 const char **codec_mime)
++{
++    const AVPacketSideData *sd;
++    const AVDOVIDecoderConfigurationRecord *dovi;
++    double fps;
++
++    sd = av_packet_side_data_get(avctx->coded_side_data, avctx->nb_coded_side_data,
++                                 AV_PKT_DATA_DOVI_CONF);
++    if (!sd || sd->size < sizeof(*dovi))
++        return 0;
++
++    dovi = (const AVDOVIDecoderConfigurationRecord *)sd->data;
++    if ((dovi->dv_profile != 5 && dovi->dv_profile != 4) ||
++        !dovi->rpu_present_flag || !dovi->bl_present_flag)
++        return 0;
++
++    *codec_mime = "video/dolby-vision";
++    /* MediaCodecInfo.CodecProfileLevel: DolbyVisionProfileDvheDtr = 0x10 (perfil 4),
++     * DvheStn = 0x20 (perfil 5); DolbyVisionLevelHd24 = 0x1 (nível 1) ... */
++    ff_AMediaFormat_setInt32(format, "profile", 1 << dovi->dv_profile);
++    if (dovi->dv_level >= 1 && dovi->dv_level <= 13)
++        ff_AMediaFormat_setInt32(format, "level", 1 << (dovi->dv_level - 1));
++
++    /* Sem a cadência, o decodificador DV do fabricante pode assumir 30 fps. */
++    fps = av_q2d(avctx->framerate);
++    if (fps > 0 && fps <= 240)
++        ff_AMediaFormat_setFloat(format, "frame-rate", fps);
++
++    av_log(avctx, AV_LOG_INFO, "Dolby Vision profile %d level %d: using video/dolby-vision\n",
++           dovi->dv_profile, dovi->dv_level);
++    return 0;
++}
++#endif
++
+ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ {
+     int ret;
+@@ -522,6 +567,12 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+         ret = hevc_set_extradata(avctx, format);
+         if (ret < 0)
+             goto done;
++
++        if (s->dolbyvision) {
++            ret = hevc_set_dolby_vision(avctx, format, &codec_mime);
++            if (ret < 0)
++                goto done;
++        }
+         break;
+ #endif
+ #if CONFIG_MPEG2_MEDIACODEC_DECODER
+@@ -784,6 +835,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
+                    OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
+     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",
+             OFFSET(operating_rate), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
++    { "dolbyvision", "Decode Dolby Vision profile 5/4 (with DOVI configuration) with the video/dolby-vision decoder; fail if there is none",
++            OFFSET(dolbyvision), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
+     { NULL }
+ };
+ 
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index 9b91c8e..629b9d4 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -742,6 +742,7 @@ static int mediacodec_dec_get_video_codec(AVCodecContext *avctx, MediaCodecDecCo
+                                           const char *mime, FFAMediaFormat *format)
+ {
+     int profile;
++    const int is_dolby_vision = !strcmp(mime, "video/dolby-vision");
+ 
+     enum AVPixelFormat pix_fmt;
+     static const enum AVPixelFormat pix_fmts[] = {
+@@ -771,11 +772,24 @@ static int mediacodec_dec_get_video_codec(AVCodecContext *avctx, MediaCodecDecCo
+     }
+ 
+     profile = ff_AMediaCodecProfile_getProfileFromAVCodecContext(avctx);
++    if (is_dolby_vision) {
++        /* Busca pelo perfil DV que mediacodecdec.c pôs no formato, não pelo Main10. */
++        int32_t dv_profile;
++        if (!ff_AMediaFormat_getInt32(format, "profile", &dv_profile))
++            return AVERROR_BUG;
++        profile = dv_profile;
++    }
+     if (profile < 0) {
+         av_log(avctx, AV_LOG_WARNING, "Unsupported or unknown profile\n");
+     }
+ 
+     s->codec_name = ff_AMediaCodecList_getCodecNameByType(mime, profile, 0, avctx);
++    if (!s->codec_name && is_dolby_vision) {
++        /* Nunca cair para video/hevc: a camada base do DV5 sai verde. */
++        av_log(avctx, AV_LOG_ERROR,
++               "No Dolby Vision decoder (video/dolby-vision, profile 0x%x) on this device\n", profile);
++        return AVERROR_DECODER_NOT_FOUND;
++    }
+     if (!s->codec_name) {
+         // getCodecNameByType() can fail due to missing JVM, while NDK
+         // mediacodec can be used without JVM.
